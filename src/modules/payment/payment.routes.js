@@ -12,6 +12,8 @@ const createPaymentLink = require('./controller/createPaymentLink.controller')
 const getPaymentLink = require('./controller/getPaymentLink.controller')
 const paymentLinkCallback = require('./controller/paymentLinkCallback.controller')
 const paymentLinkReturn = require('./controller/paymentLinkReturn.controller')
+const payWithCard = require('./controller/payWithCard.controller')
+const { payPageError } = require('./paymentLink.service')
 const { isUserAccount } = require('../../middleware/auth')
 
 // Per-user limits (the global per-IP limiter in app.js still applies too)
@@ -37,6 +39,13 @@ const paymentLinkLimiter = rateLimit({
     max: 10,
     keyGenerator: byClientIp,
     message: { message: 'Too many payment attempts. Please wait a few minutes and try again.' },
+});
+// The card form is a normal browser form post, so when limited send the customer back to the page
+const cardPayLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 10,
+    keyGenerator: byClientIp,
+    handler: (req, res) => res.redirect(303, payPageError(req.body || {}, 'too_many')),
 });
 const paymentLinkStatusLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -64,6 +73,7 @@ paymentRouter.get('/payment/return', paytabsReturn)
 
 // Public pay page (lozatv.com/pay.html): any amount, not linked to an account
 paymentRouter.post('/payment/link', paymentLinkLimiter, createPaymentLink)
+paymentRouter.post('/payment/link/pay', express.urlencoded({ extended: false, limit: '20kb' }), cardPayLimiter, payWithCard)
 paymentRouter.post('/payment/link/callback', rawBodyParser, paymentLinkCallback)
 paymentRouter.post('/payment/link/return', express.urlencoded({ extended: false, limit: '50kb' }), paymentLinkReturn)
 paymentRouter.get('/payment/link/return', paymentLinkReturn)
