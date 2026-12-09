@@ -48,7 +48,7 @@ const setResult = (tranRef, status, overrides = {}) => {
 }
 
 // ---------- app setup ----------
-let mongod, app, userModel, subscriptionModel, paymentModel;
+let mongod, app, userModel, subscriptionModel, paymentModel, paymentLinkModel;
 
 const setEnv = () => {
     Object.assign(process.env, {
@@ -77,7 +77,8 @@ before(async () => {
     userModel = require('../DB/models/user.model');
     subscriptionModel = require('../DB/models/subscription.model');
     paymentModel = require('../DB/models/payment.model');
-    await Promise.all([userModel.init(), subscriptionModel.init(), paymentModel.init()]);
+    paymentLinkModel = require('../DB/models/paymentLink.model');
+    await Promise.all([userModel.init(), subscriptionModel.init(), paymentModel.init(), paymentLinkModel.init()]);
     console.log = () => {}; // keep the test output readable
     console.warn = () => {};
 });
@@ -91,7 +92,8 @@ after(async () => {
 beforeEach(async () => {
     setEnv();
     mock.transactions.clear(); mock.requests = []; mock.queries = 0; mock.failQuery = false;
-    await Promise.all([userModel.deleteMany({}), subscriptionModel.deleteMany({}), paymentModel.deleteMany({})]);
+    await Promise.all([userModel.deleteMany({}), subscriptionModel.deleteMany({}), paymentModel.deleteMany({}), paymentLinkModel.deleteMany({})]);
+    delete process.env.PAY_LINK_RATE_AED; delete process.env.PAY_PAGE_URL;
 });
 
 let macCounter = 0;
@@ -502,5 +504,166 @@ describe('existing endpoints', () => {
         const res = await request(app).post('/subscription/start').set(authed(token)).send({ subscriptionType: 'lifetime', cost: 0 });
         assert.equal(res.status, 403);
         assert.equal((await userModel.findById(user._id)).isSubscribed, false);
+    });
+});
+
+// ---------- public pay page (pay.html?amount=..&currency=..) ----------
+let ipCounter = 0;
+const nextIp = () => `10.0.${Math.floor(++ipCounter / 250)}.${ipCounter % 250}`;
+const createLink = (body, ip = nextIp()) => request(app).post('/payment/link').set('X-Forwarded-For', ip).send(body);
+const linkCallback = (link, status = 'A', { signature } = {}) => {
+    const tx = mock.transactions.get(link.tranRef);
+    const body = JSON.stringify({ tran_ref: link.tranRef, cart_id: link.cartId, cart_currency: tx.cart_currency, cart_amount: tx.cart_amount, payment_result: { response_status: status } });
+    return request(app).post('/payment/link/callback').set('Content-Type', 'application/json').set('signature', signature ?? sign(body)).send(body);
+}
+const startLink = async (body = { amount: '100', currency: 'aed' }) => {
+    const res = await createLink(body);
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return paymentLinkModel.findOne({ token: res.body.payment.token });
+}
+
+describe('pay page payment links', () => {
+    test('converts the link amount to EGP: x16 AED/SAR, x55 USD, x1 EGP', async () => {
+        const cases = [['100', 'aed', '1600.00'], ['100', 'SAR', '1600.00'], ['10', 'usd', '550.00'], ['250.5', 'egp', '250.50'], ['0.99', 'usd', '54.45']];
+        for (const [amount, currency, expected] of cases) {
+            const res = await createLink({ amount, currency });
+            assert.equal(res.status, 201, JSON.stringify(res.body));
+            assert.equal(res.body.payment.amount, expected);
+            assert.equal(res.body.payment.currency, 'EGP');
+            assert.equal(res.body.payment.originalCurrency, currency.toUpperCase());
+        }
+        const amounts = mock.requests.map((r) => [r.cart_amount, r.cart_currency]);
+        assert.deepEqual(amounts.map(([a]) => Number(a).toFixed(2)), ['1600.00', '1600.00', '550.00', '250.50', '54.45']);
+        assert.ok(amounts.every(([, c]) => c === 'EGP'));
+    });
+
+    test('asks PayTabs for an iframe payment page with the pay-link callback and return URLs', async () => {
+        const res = await createLink({ amount: '100', currency: 'aed', reference: 'Order #55 <script>' });
+        assert.equal(res.status, 201);
+        assert.match(res.body.redirectUrl, /^https:\/\/secure-egypt\.paytabs\.com\//);
+        assert.match(res.body.payment.token, /^[a-f0-9]{32}$/);
+        assert.equal(res.body.payment.reference, 'Order #55 script');
+        const sent = mock.requests[0];
+        assert.equal(sent.framed, true);
+        assert.equal(sent.framed_return_top, true);
+        assert.equal(sent.callback, 'https://lozatv-back-app.onrender.com/payment/link/callback');
+        assert.equal(sent.return, 'https://lozatv-back-app.onrender.com/payment/link/return');
+        assert.match(sent.cart_id, /^LTP-/);
+        assert.ok(!JSON.stringify(res.body).includes(SERVER_KEY));
+        assert.equal(res.body.payment.cartId, undefined);
+        assert.equal(res.body.payment.tranRef, undefined);
+    });
+
+    test('rejects invalid amounts and unsupported currencies without calling PayTabs', async () => {
+        const bad = [{ amount: '0', currency: 'aed' }, { amount: '-5', currency: 'aed' }, { amount: 'abc', currency: 'usd' },
+            { amount: '1.234', currency: 'usd' }, { amount: '10000001', currency: 'egp' }, { amount: '10', currency: 'eur' },
+            { amount: '10' }, { currency: 'aed' }, { amount: '10', currency: 'aedx' }];
+        for (const body of bad) {
+            const res = await createLink(body);
+            assert.equal(res.status, 400, JSON.stringify(body));
+        }
+        assert.equal(mock.requests.length, 0);
+        assert.equal(await paymentLinkModel.countDocuments(), 0);
+    });
+
+    test('rates can be changed with PAY_LINK_RATE_<CODE>', async () => {
+        process.env.PAY_LINK_RATE_AED = '13.5';
+        const res = await createLink({ amount: '10', currency: 'aed' });
+        assert.equal(res.body.payment.amount, '135.00');
+        assert.equal(res.body.payment.rate, 13.5);
+    });
+
+    test('missing PayTabs credentials disable the pay page; PayTabs failures do not leak details', async () => {
+        delete process.env.PAYTABS_SERVER_KEY;
+        assert.equal((await createLink({ amount: '10', currency: 'usd' })).status, 503);
+        setEnv();
+        process.env.PAYTABS_API_URL = 'http://127.0.0.1:1';
+        const res = await createLink({ amount: '10', currency: 'usd' });
+        assert.equal(res.status, 502);
+        assert.equal((await paymentLinkModel.findOne()).status, 'failed');
+    });
+
+    test('a verified signed callback marks the payment paid; it never touches subscriptions', async () => {
+        const { user } = await makeUser(expiredFields);
+        const link = await startLink();
+        setResult(link.tranRef, 'A');
+        assert.equal((await linkCallback(link)).status, 200);
+        const status = await request(app).get(`/payment/link/${link.token}`);
+        assert.equal(status.status, 200);
+        assert.equal(status.body.payment.status, 'paid');
+        assert.equal(status.body.payment.amount, '1600.00');
+        assert.equal((await userModel.findById(user._id)).isSubscribed, false);
+        assert.equal(await subscriptionModel.countDocuments(), 0);
+        assert.equal(await paymentModel.countDocuments(), 0);
+    });
+
+    test('a bad signature, unknown order or swapped tran_ref is rejected', async () => {
+        const link = await startLink();
+        setResult(link.tranRef, 'A');
+        assert.equal((await linkCallback(link, 'A', { signature: 'bad' })).status, 401);
+        const body = JSON.stringify({ tran_ref: link.tranRef, cart_id: 'LTP-NOPE', payment_result: { response_status: 'A' } });
+        assert.equal((await request(app).post('/payment/link/callback').set('Content-Type', 'application/json').set('signature', sign(body)).send(body)).status, 404);
+        const swapped = JSON.stringify({ tran_ref: 'TST9999999999', cart_id: link.cartId, payment_result: { response_status: 'A' } });
+        assert.equal((await request(app).post('/payment/link/callback').set('Content-Type', 'application/json').set('signature', sign(swapped)).send(swapped)).status, 400);
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'pending');
+    });
+
+    test('success claimed in the callback body is not trusted: the PayTabs query decides', async () => {
+        const link = await startLink();
+        setResult(link.tranRef, 'D');
+        await linkCallback(link, 'A');
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'failed');
+    });
+
+    test('a paid amount or currency that differs from the quote is not accepted', async () => {
+        const link = await startLink();
+        setResult(link.tranRef, 'A', { cart_amount: '1.00', tran_total: '1.00' });
+        await linkCallback(link);
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'pending');
+    });
+
+    test('the return URL verifies and sends the customer back to pay.html with the order token', async () => {
+        const link = await startLink();
+        setResult(link.tranRef, 'A');
+        const res = await request(app).post('/payment/link/return').type('form').send({ tranRef: link.tranRef, cartId: link.cartId, respStatus: 'A' });
+        assert.equal(res.status, 303);
+        assert.equal(res.headers.location, `https://lozatv.com/pay.html?order=${link.token}`);
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'paid');
+        const unknown = await request(app).get('/payment/link/return?cartId=LTP-NOPE');
+        assert.equal(unknown.status, 303);
+        assert.equal(unknown.headers.location, 'https://lozatv.com/pay.html');
+    });
+
+    test('status polling re-checks pending payments and a paid payment is never downgraded', async () => {
+        const link = await startLink();
+        assert.equal((await request(app).get(`/payment/link/${link.token}`)).body.payment.status, 'pending');
+        setResult(link.tranRef, 'A');
+        await paymentLinkModel.updateOne({ _id: link._id }, { $unset: { lastCheckedAt: 1 } });
+        assert.equal((await request(app).get(`/payment/link/${link.token}`)).body.payment.status, 'paid');
+        setResult(link.tranRef, 'D');
+        await linkCallback(link, 'D');
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'paid');
+    });
+
+    test('unknown or malformed tokens return 404', async () => {
+        assert.equal((await request(app).get('/payment/link/abc')).status, 404);
+        assert.equal((await request(app).get(`/payment/link/${'0'.repeat(32)}`)).status, 404);
+    });
+
+    test('creating payments is rate limited per client', async () => {
+        const ip = '203.0.113.9';
+        const statuses = [];
+        for (let i = 0; i < 11; i++) statuses.push((await createLink({ amount: '1', currency: 'egp' }, ip)).status);
+        assert.deepEqual(statuses.slice(0, 10), Array(10).fill(201));
+        assert.equal(statuses[10], 429);
+    });
+
+    test('subscription checkout and callbacks are unaffected (no framed params)', async () => {
+        const { payment } = await startPayment('yearly');
+        assert.equal(mock.requests[0].framed, undefined);
+        assert.equal(mock.requests[0].callback, 'https://lozatv-back-app.onrender.com/payment/callback');
+        setResult(payment.tranRef, 'A');
+        assert.equal((await callback(payment)).status, 200);
+        assert.equal((await paymentModel.findById(payment._id)).status, 'paid');
     });
 });

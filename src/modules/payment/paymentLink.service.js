@@ -1,0 +1,201 @@
+const crypto = require('crypto')
+const paymentLinkModel = require('../../../DB/models/paymentLink.model')
+const { parseAmount, getConfigProblems, getPaytabsConfig } = require('./payment.config')
+const paytabs = require('./paytabs.client')
+const { evaluateQueryResult } = require('./payment.service')
+
+// Public pay page: lozatv.com/pay.html?amount=100&currency=aed
+// The amount comes from the link and is converted to EGP with these rates
+// (EGP per 1 unit). Each one can be changed on Render without touching the code.
+const DEFAULT_RATES = { EGP: 1, AED: 16, SAR: 16, USD: 55 };
+const MAX_ORIGINAL_AMOUNT = 1000000;
+const RECHECK_INTERVAL_MS = 10 * 1000;
+const pendingExpiryMs = () => Number(process.env.PAYMENT_PENDING_EXPIRY_MINUTES || 120) * 60 * 1000;
+
+const httpError = (status, message, code) => {
+    const error = new Error(message);
+    error.status = status;
+    if (code) error.code = code;
+    return error;
+}
+
+const log = (event, link, extra = {}) => {
+    console.log(`[payment-link] ${event}`, JSON.stringify({ token: link.token, cartId: link.cartId, tranRef: link.tranRef, status: link.status, ...extra }));
+}
+
+const getRate = (currency) => {
+    if (typeof currency !== 'string' || !/^[a-z]{3}$/i.test(currency.trim())) return null;
+    const code = currency.trim().toUpperCase();
+    if (!(code in DEFAULT_RATES)) return null;
+    const configured = Number(process.env[`PAY_LINK_RATE_${code}`]);
+    return { code, rate: configured > 0 ? configured : DEFAULT_RATES[code] };
+}
+
+// Same validation as the plan prices: a positive number with at most 2 decimals
+const quote = (amount, currency) => {
+    const originalMinor = parseAmount(amount);
+    if (!originalMinor || originalMinor > MAX_ORIGINAL_AMOUNT * 100) throw httpError(400, 'Invalid amount.', 'INVALID_AMOUNT');
+    const rate = getRate(currency);
+    if (!rate) throw httpError(400, 'Unsupported currency. Use EGP, AED, SAR or USD.', 'INVALID_CURRENCY');
+    return {
+        originalAmount: originalMinor / 100,
+        originalCurrency: rate.code,
+        rate: rate.rate,
+        amountMinor: Math.round(originalMinor * rate.rate),
+        currency: getPaytabsConfig().currency
+    };
+}
+
+const cleanReference = (value) => {
+    if (typeof value !== 'string') return undefined;
+    const reference = value.trim().replace(/[^\w .:#\-/]/g, '').slice(0, 64);
+    return reference || undefined;
+}
+
+// Derived from the configured subscription URLs so no new settings are needed
+const linkUrls = () => {
+    const c = getPaytabsConfig();
+    return {
+        callbackUrl: new URL('/payment/link/callback', c.callbackUrl).toString(),
+        returnUrl: new URL('/payment/link/return', c.returnUrl).toString(),
+        payPageUrl: process.env.PAY_PAGE_URL || 'https://lozatv.com/pay.html'
+    };
+}
+
+const toPublic = (link) => ({
+    token: link.token,
+    originalAmount: link.originalAmount.toFixed(2),
+    originalCurrency: link.originalCurrency,
+    rate: link.rate,
+    amount: (link.amountMinor / 100).toFixed(2),
+    currency: link.currency,
+    reference: link.reference || null,
+    status: link.status,
+    createdAt: link.createdAt,
+    paidAt: link.paidAt || null
+});
+
+const createPaymentLink = async ({ amount, currency, reference }) => {
+    const q = quote(amount, currency);
+    const problems = getConfigProblems();
+    if (problems.length) {
+        console.error('[payment-link] unavailable, missing config:', problems.join(', '));
+        throw httpError(503, 'Online payment is not available right now. Please try again later.', 'PAYMENTS_UNAVAILABLE');
+    }
+
+    const link = await paymentLinkModel.create({
+        ...q,
+        token: crypto.randomBytes(16).toString('hex'),
+        cartId: `LTP-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`.toUpperCase(),
+        reference: cleanReference(reference)
+    });
+
+    const urls = linkUrls();
+    let result = null;
+    try {
+        result = await paytabs.createPaymentPage({
+            cartId: link.cartId,
+            amount: (link.amountMinor / 100).toFixed(2),
+            currency: link.currency,
+            description: `LozaTV payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
+            callbackUrl: urls.callbackUrl,
+            returnUrl: urls.returnUrl,
+            framed: true
+        });
+    } catch (error) {
+        log('initiate_error', link, { error: error.message });
+    }
+
+    if (!result || !result.redirect_url || !result.tran_ref) {
+        link.status = 'failed';
+        link.responseMessage = 'Could not start payment';
+        await link.save();
+        log('initiate_failed', link);
+        throw httpError(502, 'Could not start the payment. Please try again.', 'PAYTABS_ERROR');
+    }
+
+    link.tranRef = String(result.tran_ref);
+    link.redirectUrl = String(result.redirect_url);
+    await link.save();
+    log('initiated', link, { amountMinor: link.amountMinor });
+    return { ...toPublic(link), redirectUrl: link.redirectUrl };
+}
+
+const resultFields = (result) => ({
+    responseStatus: result.response_status,
+    responseCode: String(result.response_code || ''),
+    responseMessage: String(result.response_message || '').slice(0, 200)
+});
+
+// Asks PayTabs for the real result (same checks as subscription payments) and stores it.
+// Safe to call any number of times; a paid link is never changed again.
+const verifyPaymentLink = async (link) => {
+    if (!link.tranRef || link.status === 'paid') return link;
+
+    let data;
+    try {
+        data = await paytabs.queryTransaction(link.tranRef);
+    } catch (error) {
+        log('verify_unavailable', link, { error: error.message });
+        await paymentLinkModel.updateOne({ _id: link._id }, { $set: { lastCheckedAt: new Date() } });
+        return paymentLinkModel.findById(link._id);
+    }
+
+    const { status, result, reason } = evaluateQueryResult(link, data);
+    const now = new Date();
+    const set = { lastCheckedAt: now };
+    if (status === 'paid') {
+        Object.assign(set, { status: 'paid', paidAt: now, ...resultFields(result) });
+    } else if (status && status !== 'pending') {
+        Object.assign(set, { status, ...resultFields(result) });
+    } else if (!status && reason !== 'no_result') {
+        console.warn('[payment-link] verification mismatch', JSON.stringify({ token: link.token, cartId: link.cartId, reason }));
+    } else if (now - link.createdAt > pendingExpiryMs()) {
+        set.status = 'expired';
+    }
+
+    await paymentLinkModel.updateOne({ _id: link._id, status: { $ne: 'paid' } }, { $set: set });
+    const updated = await paymentLinkModel.findById(link._id);
+    if (set.status && set.status !== link.status) log(`verified_${updated.status}`, updated);
+    return updated;
+}
+
+const handleLinkCallback = async ({ rawBody, signature, body }) => {
+    if (!paytabs.isValidCallbackSignature(rawBody, signature)) throw httpError(401, 'Invalid signature');
+    const cartId = body && typeof body.cart_id === 'string' ? body.cart_id : null;
+    const tranRef = body && typeof body.tran_ref === 'string' ? body.tran_ref : null;
+    if (!cartId || !tranRef) throw httpError(400, 'Invalid payload');
+
+    const link = await paymentLinkModel.findOne({ cartId });
+    if (!link) throw httpError(404, 'Unknown order');
+    if (link.tranRef !== tranRef) throw httpError(400, 'Invalid payload');
+    return verifyPaymentLink(link);
+}
+
+// The browser coming back from PayTabs: verify, then show the result on the pay page
+const handleLinkReturn = async (params) => {
+    const cartId = [params.cartId, params.cart_id].find(value => typeof value === 'string') || null;
+    const link = cartId ? await paymentLinkModel.findOne({ cartId }) : null;
+    if (link) {
+        try {
+            await verifyPaymentLink(link);
+        } catch (error) {
+            log('return_verify_error', link, { error: error.message });
+        }
+    }
+    const url = new URL(linkUrls().payPageUrl);
+    if (link) url.searchParams.set('order', link.token);
+    return url.toString();
+}
+
+const getPaymentLink = async (token) => {
+    if (!/^[a-f0-9]{32}$/.test(String(token))) throw httpError(404, 'Payment not found');
+    let link = await paymentLinkModel.findOne({ token });
+    if (!link) throw httpError(404, 'Payment not found');
+    if (link.status === 'pending' && (!link.lastCheckedAt || Date.now() - link.lastCheckedAt > RECHECK_INTERVAL_MS)) {
+        link = await verifyPaymentLink(link);
+    }
+    return toPublic(link);
+}
+
+module.exports = { createPaymentLink, verifyPaymentLink, handleLinkCallback, handleLinkReturn, getPaymentLink, quote, DEFAULT_RATES };

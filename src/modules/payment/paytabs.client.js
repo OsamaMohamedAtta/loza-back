@@ -53,7 +53,9 @@ function post(path, body) {
     });
 }
 
-async function createPaymentPage({ cartId, amount, currency, description }) {
+// callbackUrl / returnUrl override the configured URLs; framed shows the PayTabs page
+// inside an iframe and, after payment, sends the whole browser window to the return URL
+async function createPaymentPage({ cartId, amount, currency, description, callbackUrl, returnUrl, framed }) {
     const c = getPaytabsConfig();
     return post('/payment/request', {
         profile_id: c.profileId,
@@ -65,8 +67,9 @@ async function createPaymentPage({ cartId, amount, currency, description }) {
         cart_description: description,
         paypage_lang: 'en',
         hide_shipping: true,
-        callback: c.callbackUrl,
-        return: c.returnUrl
+        callback: callbackUrl || c.callbackUrl,
+        return: returnUrl || c.returnUrl,
+        ...(framed ? { framed: true, framed_return_top: true } : {})
     });
 }
 
