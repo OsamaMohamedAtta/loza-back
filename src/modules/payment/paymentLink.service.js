@@ -283,9 +283,12 @@ const payWithCard = async (body = {}, ip) => {
             customer
         });
     } catch (error) {
-        log('card_initiate_error', link, { error: error.message });
+        log('card_initiate_error', link, { error: error.message, paytabsCode: error.paytabsCode, paytabsMessage: error.paytabsMessage });
     }
 
+    if (result && !result.tran_ref) {
+        log('card_initiate_no_tran_ref', link, { paytabsCode: result.code, paytabsMessage: typeof result.message === 'string' ? result.message.slice(0, 300) : undefined });
+    }
     if (!result || !result.tran_ref) {
         link.status = 'failed';
         link.responseMessage = 'Card payment could not be started';

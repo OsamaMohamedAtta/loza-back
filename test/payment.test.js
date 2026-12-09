@@ -738,8 +738,14 @@ describe('pay page card form (Managed Form)', () => {
     });
 
     test('a token PayTabs rejects marks the payment failed without leaking details', async () => {
+        const logged = [];
+        const original = console.log;
+        console.log = (...args) => logged.push(args.join(' '));
         const res = await cardPay({ token: 'badtoken' });
+        console.log = original;
         assert.equal(errorOf(res), 'card_failed');
+        assert.ok(logged.some((line) => line.includes('card_initiate_error') && line.includes('Invalid token') && line.includes('206')), 'PayTabs reason is logged');
+        assert.ok(!res.headers.location.includes('Invalid'));
         assert.equal((await paymentLinkModel.findOne()).status, 'failed');
     });
 

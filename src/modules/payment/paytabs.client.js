@@ -14,10 +14,13 @@ const { getPaytabsConfig } = require('./payment.config');
 const REQUEST_TIMEOUT_MS = 15000;
 
 class PaytabsError extends Error {
-    constructor(message, status) {
+    constructor(message, status, details = {}) {
         super(message);
         this.name = 'PaytabsError';
         this.status = status;
+        // PayTabs' own error code/message, for server logs only (never sent to customers)
+        this.paytabsCode = details.code;
+        this.paytabsMessage = details.message;
     }
 }
 
@@ -42,7 +45,10 @@ function post(path, body) {
                 try { data = JSON.parse(text); } catch (_) {}
                 if (res.statusCode < 200 || res.statusCode >= 300 || !data || typeof data !== 'object') {
                     // Never forward the raw PayTabs message to the customer; callers log the status only
-                    return reject(new PaytabsError(`PayTabs HTTP ${res.statusCode}`, res.statusCode));
+                    const details = data && typeof data === 'object'
+                        ? { code: data.code, message: typeof data.message === 'string' ? data.message.slice(0, 300) : undefined }
+                        : {};
+                    return reject(new PaytabsError(`PayTabs HTTP ${res.statusCode}`, res.statusCode, details));
                 }
                 resolve(data);
             });
