@@ -8,6 +8,10 @@ const getPayment = require('./controller/getPayment.controller')
 const getSubscriptionStatus = require('./controller/getSubscriptionStatus.controller')
 const paytabsCallback = require('./controller/paytabsCallback.controller')
 const paytabsReturn = require('./controller/paytabsReturn.controller')
+const createPaymentLink = require('./controller/createPaymentLink.controller')
+const getPaymentLink = require('./controller/getPaymentLink.controller')
+const paymentLinkCallback = require('./controller/paymentLinkCallback.controller')
+const paymentLinkReturn = require('./controller/paymentLinkReturn.controller')
 const { isUserAccount } = require('../../middleware/auth')
 
 // Per-user limits (the global per-IP limiter in app.js still applies too)
@@ -22,6 +26,22 @@ const statusLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 30,
     keyGenerator: byUser,
+    message: { message: 'Too many requests, please try again later.' },
+});
+
+// The pay page is public, so its limits are per client IP (first X-Forwarded-For entry
+// on Render, where req.ip is the proxy). This is a soft limit against abuse.
+const byClientIp = (req) => String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+const paymentLinkLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 10,
+    keyGenerator: byClientIp,
+    message: { message: 'Too many payment attempts. Please wait a few minutes and try again.' },
+});
+const paymentLinkStatusLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    keyGenerator: byClientIp,
     message: { message: 'Too many requests, please try again later.' },
 });
 
@@ -41,5 +61,12 @@ paymentRouter.get('/payment/subscription', isUserAccount, statusLimiter, getSubs
 paymentRouter.post('/payment/callback', rawBodyParser, paytabsCallback)
 paymentRouter.post('/payment/return', express.urlencoded({ extended: false, limit: '50kb' }), paytabsReturn)
 paymentRouter.get('/payment/return', paytabsReturn)
+
+// Public pay page (lozatv.com/pay.html): any amount, not linked to an account
+paymentRouter.post('/payment/link', paymentLinkLimiter, createPaymentLink)
+paymentRouter.post('/payment/link/callback', rawBodyParser, paymentLinkCallback)
+paymentRouter.post('/payment/link/return', express.urlencoded({ extended: false, limit: '50kb' }), paymentLinkReturn)
+paymentRouter.get('/payment/link/return', paymentLinkReturn)
+paymentRouter.get('/payment/link/:token', paymentLinkStatusLimiter, getPaymentLink)
 
 module.exports = paymentRouter;

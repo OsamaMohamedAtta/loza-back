@@ -50,3 +50,26 @@ See `.env.example`. These are required for payments: `PAYTABS_PROFILE_ID`, `PAYT
 ## Tests
 `npm test` runs the payment tests against the real app with an in-memory MongoDB and a mocked PayTabs server.
 If MongoDB can't be downloaded, set `MONGOMS_SYSTEM_BINARY` to a local `mongod`.
+
+## Public pay page (`pay.html`)
+
+`https://lozatv.com/pay.html?amount=100&currency=aed&ref=Order-55` takes a payment of any
+amount without an account. It does **not** activate a subscription; it only records the payment.
+
+- The server converts the amount to EGP: AED ×16, SAR ×16, USD ×55, EGP ×1
+  (change with `PAY_LINK_RATE_AED`, `PAY_LINK_RATE_SAR`, `PAY_LINK_RATE_USD`, `PAY_LINK_RATE_EGP`).
+  The page only shows the quote; the server calculation is what is charged.
+- PayTabs runs in iFrame mode (`framed: true`, `framed_return_top: true`), so the card form
+  appears inside the pay page. Apple Pay / Samsung Pay are not available in iFrame mode.
+- Results are verified the same way as subscriptions (signed callback + `/payment/query`,
+  amount/currency/cart/tran_ref must match). Stored in the `paymentlinks` collection.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/payment/link` | `{ amount, currency, reference? }` → `{ payment, redirectUrl }`; 10 per 10 min per IP |
+| GET | `/payment/link/:token` | Status (`pending`, `paid`, `failed`, `cancelled`, `expired`) |
+| POST | `/payment/link/callback` | PayTabs server callback (signature checked) |
+| GET/POST | `/payment/link/return` | Browser return → `pay.html?order=<token>` |
+
+The callback and return URLs are derived from `PAYTABS_CALLBACK_URL` / `PAYTABS_RETURN_URL`,
+so no new required settings. Docs: https://docs.paytabs.com/PT2-API-Endpoints/Integration-Types-Manuals/Supported-Features/IFrame-Mode
