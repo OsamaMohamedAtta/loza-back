@@ -73,6 +73,26 @@ async function createPaymentPage({ cartId, amount, currency, description, callba
     });
 }
 
+// Managed Form: the card was entered on our own page and turned into a one-time
+// payment token by PayTabs' paylib.js. customer_details are required (there is no
+// PayTabs page to collect them). If the card needs 3-D Secure the response has a redirect_url.
+async function createManagedPayment({ cartId, amount, currency, description, callbackUrl, returnUrl, paymentToken, customer }) {
+    const c = getPaytabsConfig();
+    return post('/payment/request', {
+        profile_id: c.profileId,
+        tran_type: 'sale',
+        tran_class: 'ecom',
+        cart_id: cartId,
+        cart_currency: currency,
+        cart_amount: Number(amount),
+        cart_description: description,
+        payment_token: paymentToken,
+        customer_details: customer,
+        callback: callbackUrl || c.callbackUrl,
+        return: returnUrl || c.returnUrl
+    });
+}
+
 async function queryTransaction(tranRef) {
     const c = getPaytabsConfig();
     return post('/payment/query', { profile_id: c.profileId, tran_ref: tranRef });
@@ -89,4 +109,4 @@ function isValidCallbackSignature(rawBody, signature) {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-module.exports = { PaytabsError, createPaymentPage, queryTransaction, isValidCallbackSignature };
+module.exports = { PaytabsError, createPaymentPage, createManagedPayment, queryTransaction, isValidCallbackSignature };

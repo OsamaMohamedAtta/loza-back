@@ -11,6 +11,9 @@ const paymentLinkSchema = new mongoose.Schema({
     amountMinor: { type: Number, required: true }, // Amount charged in EGP minor units (piastres)
     currency: { type: String, required: true }, // Currency charged (EGP)
     reference: { type: String }, // Optional reference from the link (invoice, MAC address...)
+    method: { type: String, enum: ['hosted', 'card_form'], default: 'hosted' }, // card_form = PayTabs Managed Form on pay.html
+    customerName: { type: String },
+    customerEmail: { type: String },
     status: { type: String, enum: ['pending', 'paid', 'failed', 'cancelled', 'expired'], default: 'pending', index: true },
     tranRef: { type: String, unique: true, sparse: true }, // PayTabs transaction reference
     redirectUrl: { type: String },

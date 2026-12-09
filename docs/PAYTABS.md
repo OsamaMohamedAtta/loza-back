@@ -73,3 +73,19 @@ amount without an account. It does **not** activate a subscription; it only reco
 
 The callback and return URLs are derived from `PAYTABS_CALLBACK_URL` / `PAYTABS_RETURN_URL`,
 so no new required settings. Docs: https://docs.paytabs.com/PT2-API-Endpoints/Integration-Types-Manuals/Supported-Features/IFrame-Mode
+
+### Card form on pay.html (PayTabs Managed Form)
+
+`pay.html` shows its own card form. PayTabs' `paylib.js` (loaded from
+`https://secure-egypt.paytabs.com/payment/js/paylib.js` with the profile's **client key**, which is
+public) sends the card details straight to PayTabs and replaces them with a one-time `token`;
+the browser then posts the form to `POST /payment/link/pay`. Card numbers never reach this server.
+
+- The server recalculates the EGP amount and calls `/payment/request` with `payment_token` and the
+  required `customer_details` (name, email, phone, street1, city, state, country, optional zip, ip).
+- 3-D Secure cards: PayTabs returns `redirect_url`; the browser goes to the bank page and PayTabs posts
+  it back to `/payment/link/return` → `pay.html?order=<token>`.
+- Other cards are processed immediately and verified with `/payment/query`.
+- Errors send the customer back to the same link with `&error=invalid_details|card_error|card_failed|unavailable|too_many`.
+- Managed Form must be enabled on the PayTabs profile, and PayTabs lists it as suitable for merchants at
+  PCI DSS **SAQ A-EP** level. Docs: https://docs.paytabs.com/manuals/PT-API-Endpoints/Integration-Types-Manuals/Managed-Form/Managed-Form-Step-3-Initiating-Payment/Managed-Form-Initiating-Payment

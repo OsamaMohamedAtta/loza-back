@@ -27,9 +27,16 @@ const paytabsServer = http.createServer((req, res) => {
         const data = JSON.parse(body);
         if (req.url === '/payment/request') {
             mock.requests.push(data);
+            if (data.payment_token === 'badtoken') return send(400, { code: 206, message: 'Invalid token' });
             const tranRef = `TST${String(mock.nextRef++).padStart(10, '0')}`;
             const amount = Number(data.cart_amount).toFixed(2);
             mock.transactions.set(tranRef, { tran_ref: tranRef, cart_id: data.cart_id, cart_currency: data.cart_currency, cart_amount: amount, tran_type: 'Sale', tran_currency: data.cart_currency, tran_total: amount });
+            if (data.payment_token) {
+                // Managed Form: 3-D Secure cards get a redirect_url, others are processed straight away
+                if (data.payment_token.startsWith('3ds')) return send(200, { tran_ref: tranRef, cart_id: data.cart_id, redirect_url: `https://secure-egypt.paytabs.com/payment/wr/${tranRef}` });
+                Object.assign(mock.transactions.get(tranRef), { payment_result: { response_status: mock.managedResult || 'A', response_code: 'G1', response_message: 'Authorised' } });
+                return send(200, { tran_ref: tranRef, cart_id: data.cart_id });
+            }
             return send(200, { tran_ref: tranRef, cart_id: data.cart_id, redirect_url: `https://secure-egypt.paytabs.com/payment/page/${tranRef}` });
         }
         if (req.url === '/payment/query') {
@@ -91,7 +98,7 @@ after(async () => {
 
 beforeEach(async () => {
     setEnv();
-    mock.transactions.clear(); mock.requests = []; mock.queries = 0; mock.failQuery = false;
+    mock.transactions.clear(); mock.requests = []; mock.queries = 0; mock.failQuery = false; mock.managedResult = null;
     await Promise.all([userModel.deleteMany({}), subscriptionModel.deleteMany({}), paymentModel.deleteMany({}), paymentLinkModel.deleteMany({})]);
     delete process.env.PAY_LINK_RATE_AED; delete process.env.PAY_PAGE_URL;
 });
@@ -665,5 +672,87 @@ describe('pay page payment links', () => {
         setResult(payment.tranRef, 'A');
         assert.equal((await callback(payment)).status, 200);
         assert.equal((await paymentModel.findById(payment._id)).status, 'paid');
+    });
+});
+
+// ---------- pay page card form (PayTabs Managed Form) ----------
+const CUSTOMER = { name: 'Test Customer', email: 'customer@example.com', phone: '+971501234567', street1: 'Street 1', city: 'Dubai', state: 'Dubai', country: 'ae' };
+const cardPay = (fields, ip = nextIp()) => request(app).post('/payment/link/pay').set('X-Forwarded-For', ip).type('form')
+    .send({ amount: '100', currency: 'aed', ref: 'Order-55', token: '3dsTOKEN123', ...CUSTOMER, ...fields });
+const errorOf = (res) => new URL(res.headers.location).searchParams.get('error');
+
+describe('pay page card form (Managed Form)', () => {
+    test('sends the PayTabs token, customer details and the server-calculated EGP amount', async () => {
+        const res = await cardPay({}, '198.51.100.7');
+        assert.equal(res.status, 303);
+        const sent = mock.requests[0];
+        assert.equal(sent.payment_token, '3dsTOKEN123');
+        assert.equal(Number(sent.cart_amount).toFixed(2), '1600.00');
+        assert.equal(sent.cart_currency, 'EGP');
+        assert.deepEqual(sent.customer_details, { ...CUSTOMER, country: 'AE', ip: '198.51.100.7' });
+        assert.equal(sent.return, 'https://lozatv-back-app.onrender.com/payment/link/return');
+        assert.equal(sent.callback, 'https://lozatv-back-app.onrender.com/payment/link/callback');
+        assert.equal(sent.framed, undefined);
+        const link = await paymentLinkModel.findOne();
+        assert.deepEqual([link.method, link.customerEmail, link.reference, link.status], ['card_form', 'customer@example.com', 'Order-55', 'pending']);
+        assert.equal(JSON.stringify(link.toObject()).includes('3dsTOKEN123'), false);
+    });
+
+    test('3-D Secure cards go to the bank page, then the return URL confirms with PayTabs', async () => {
+        const res = await cardPay();
+        assert.match(res.headers.location, /^https:\/\/secure-egypt\.paytabs\.com\/payment\/wr\/TST/);
+        const link = await paymentLinkModel.findOne();
+        setResult(link.tranRef, 'A');
+        const back = await request(app).post('/payment/link/return').type('form').send({ cartId: link.cartId, tranRef: link.tranRef, respStatus: 'A' });
+        assert.equal(back.headers.location, `https://lozatv.com/pay.html?order=${link.token}`);
+        assert.equal((await paymentLinkModel.findById(link._id)).status, 'paid');
+    });
+
+    test('cards without 3-D Secure are verified straight away and the customer sees the result', async () => {
+        const res = await cardPay({ token: 'plainTOKEN123' });
+        const link = await paymentLinkModel.findOne();
+        assert.equal(res.headers.location, `https://lozatv.com/pay.html?order=${link.token}`);
+        assert.equal(link.status, 'paid');
+        assert.ok(mock.queries >= 1);
+    });
+
+    test('a declined card is recorded as failed', async () => {
+        mock.managedResult = 'D';
+        await cardPay({ token: 'plainTOKEN123' });
+        assert.equal((await paymentLinkModel.findOne()).status, 'failed');
+    });
+
+    test('missing or invalid details send the customer back to the same link with an error', async () => {
+        for (const fields of [{ email: 'nope' }, { name: '' }, { country: 'Egypt' }, { phone: 'abc' }, { amount: '-1' }, { currency: 'eur' }]) {
+            const res = await cardPay(fields);
+            assert.equal(res.status, 303);
+            const url = new URL(res.headers.location);
+            assert.equal(url.origin + url.pathname, 'https://lozatv.com/pay.html');
+            assert.equal(url.searchParams.get('error'), 'invalid_details');
+        }
+        assert.equal(errorOf(await cardPay({ token: '' })), 'card_error');
+        assert.equal(errorOf(await cardPay({ token: '<script>' })), 'card_error');
+        const back = new URL((await cardPay({ email: 'nope' })).headers.location);
+        assert.deepEqual([back.searchParams.get('amount'), back.searchParams.get('currency'), back.searchParams.get('ref')], ['100', 'aed', 'Order-55']);
+        assert.equal(mock.requests.length, 0);
+    });
+
+    test('a token PayTabs rejects marks the payment failed without leaking details', async () => {
+        const res = await cardPay({ token: 'badtoken' });
+        assert.equal(errorOf(res), 'card_failed');
+        assert.equal((await paymentLinkModel.findOne()).status, 'failed');
+    });
+
+    test('missing PayTabs credentials disable the card form', async () => {
+        delete process.env.PAYTABS_SERVER_KEY;
+        assert.equal(errorOf(await cardPay()), 'unavailable');
+    });
+
+    test('card payments are rate limited per client and the customer is sent back to the page', async () => {
+        const ip = '203.0.113.50';
+        let last;
+        for (let i = 0; i < 11; i++) last = await cardPay({}, ip);
+        assert.equal(errorOf(last), 'too_many');
+        assert.equal(new URL(last.headers.location).searchParams.get('amount'), '100');
     });
 });

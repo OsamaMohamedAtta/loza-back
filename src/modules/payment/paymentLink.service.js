@@ -199,3 +199,122 @@ const getPaymentLink = async (token) => {
 }
 
 module.exports = { createPaymentLink, verifyPaymentLink, handleLinkCallback, handleLinkReturn, getPaymentLink, quote, DEFAULT_RATES };
+
+// ---------- Managed Form (card form on pay.html) ----------
+
+const CUSTOMER_FIELDS = {
+    name: { max: 100, pattern: /^[^<>{}"\\]{2,100}$/ },
+    email: { max: 100, pattern: /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/ },
+    phone: { max: 20, pattern: /^\+?[0-9 ()-]{6,20}$/ },
+    street1: { max: 100, pattern: /^[^<>{}"\\]{2,100}$/ },
+    city: { max: 50, pattern: /^[^<>{}"\\]{2,50}$/ },
+    state: { max: 50, pattern: /^[^<>{}"\\]{2,50}$/ },
+    country: { max: 2, pattern: /^[A-Z]{2}$/ },
+    zip: { max: 12, pattern: /^[A-Za-z0-9 -]{0,12}$/, optional: true }
+};
+
+const readCustomer = (body, ip) => {
+    const customer = {};
+    for (const [field, rule] of Object.entries(CUSTOMER_FIELDS)) {
+        let value = typeof body[field] === 'string' ? body[field].trim() : '';
+        if (field === 'country') value = value.toUpperCase();
+        if (!value && rule.optional) continue;
+        if (value.length > rule.max || !rule.pattern.test(value)) throw httpError(400, `Invalid ${field}.`, 'INVALID_DETAILS');
+        customer[field] = value;
+    }
+    if (ip) customer.ip = ip;
+    return customer;
+}
+
+// Where the browser goes when the card form can't be processed: back to the same pay link
+const payPageError = (body, code) => {
+    const url = new URL(linkUrls().payPageUrl);
+    for (const [from, to] of [['amount', 'amount'], ['currency', 'currency'], ['ref', 'ref']]) {
+        if (typeof body[from] === 'string' && body[from].length <= 64) url.searchParams.set(to, body[from]);
+    }
+    url.searchParams.set('error', code);
+    return url.toString();
+}
+
+const isHttpsUrl = (value) => {
+    try { return new URL(value).protocol === 'https:'; } catch (_) { return false; }
+}
+
+// POST /payment/link/pay (a normal browser form post from pay.html).
+// Returns the URL to send the browser to: the bank's 3-D Secure page, or pay.html with the result.
+const payWithCard = async (body = {}, ip) => {
+    let q, customer;
+    try {
+        q = quote(body.amount, body.currency);
+        customer = readCustomer(body, ip);
+    } catch (error) {
+        return payPageError(body, 'invalid_details');
+    }
+    const paymentToken = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!/^[A-Za-z0-9_-]{6,256}$/.test(paymentToken)) return payPageError(body, 'card_error');
+
+    const problems = getConfigProblems();
+    if (problems.length) {
+        console.error('[payment-link] unavailable, missing config:', problems.join(', '));
+        return payPageError(body, 'unavailable');
+    }
+
+    const link = await paymentLinkModel.create({
+        ...q,
+        token: crypto.randomBytes(16).toString('hex'),
+        cartId: `LTP-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`.toUpperCase(),
+        reference: cleanReference(body.ref),
+        method: 'card_form',
+        customerName: customer.name,
+        customerEmail: customer.email
+    });
+
+    const urls = linkUrls();
+    let result = null;
+    try {
+        result = await paytabs.createManagedPayment({
+            cartId: link.cartId,
+            amount: (link.amountMinor / 100).toFixed(2),
+            currency: link.currency,
+            description: `LozaTV payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
+            callbackUrl: urls.callbackUrl,
+            returnUrl: urls.returnUrl,
+            paymentToken,
+            customer
+        });
+    } catch (error) {
+        log('card_initiate_error', link, { error: error.message });
+    }
+
+    if (!result || !result.tran_ref) {
+        link.status = 'failed';
+        link.responseMessage = 'Card payment could not be started';
+        await link.save();
+        log('card_initiate_failed', link);
+        return payPageError(body, 'card_failed');
+    }
+
+    link.tranRef = String(result.tran_ref);
+    if (result.redirect_url && isHttpsUrl(result.redirect_url)) {
+        // 3-D Secure: the bank's page, then PayTabs posts the browser back to /payment/link/return
+        link.redirectUrl = String(result.redirect_url);
+        await link.save();
+        log('card_3ds', link, { amountMinor: link.amountMinor });
+        return link.redirectUrl;
+    }
+
+    // No 3-D Secure: the payment was processed now. The query decides, never the response itself.
+    await link.save();
+    log('card_processed', link, { amountMinor: link.amountMinor });
+    try {
+        await verifyPaymentLink(link);
+    } catch (error) {
+        log('card_verify_error', link, { error: error.message });
+    }
+    const url = new URL(urls.payPageUrl);
+    url.searchParams.set('order', link.token);
+    return url.toString();
+}
+
+module.exports.payWithCard = payWithCard;
+module.exports.payPageError = payPageError;
