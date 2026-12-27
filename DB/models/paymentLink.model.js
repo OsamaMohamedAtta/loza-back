@@ -17,6 +17,7 @@ const paymentLinkSchema = new mongoose.Schema({
     status: { type: String, enum: ['pending', 'paid', 'failed', 'cancelled', 'expired'], default: 'pending', index: true },
     tranRef: { type: String, unique: true, sparse: true }, // PayTabs transaction reference
     redirectUrl: { type: String },
+    site: { type: String }, // Website of the pay page (lozatv.com / vanplayer.com): the customer returns there
     responseStatus: { type: String },
     responseCode: { type: String },
     responseMessage: { type: String },
