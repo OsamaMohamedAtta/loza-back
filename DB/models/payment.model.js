@@ -11,6 +11,7 @@ const paymentSchema = new mongoose.Schema({
     status: { type: String, enum: ['pending', 'paid', 'failed', 'cancelled', 'expired'], default: 'pending', index: true },
     tranRef: { type: String, unique: true, sparse: true }, // PayTabs transaction reference
     redirectUrl: { type: String },
+    site: { type: String }, // Website the payment started on (lozatv.com / vanplayer.com): the customer returns there
     responseStatus: { type: String }, // Last verified PayTabs result (status codes only)
     responseCode: { type: String },
     responseMessage: { type: String },

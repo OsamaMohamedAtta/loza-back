@@ -3,6 +3,7 @@ const userModel = require('../../../DB/models/user.model')
 const paymentModel = require('../../../DB/models/payment.model')
 const { getPlan, getConfigProblems, getPaytabsConfig } = require('./payment.config')
 const paytabs = require('./paytabs.client')
+const { knownSite, pageUrl, brandName } = require('./sites')
 const { activateSubscription, isSubscriptionActive, isLifetimeEndDate } = require('../subscription/subscription.service')
 
 // PayTabs payment_result.response_status values. Only "A" is a successful payment.
@@ -44,7 +45,7 @@ const toPublic = (payment) => ({
     paidAt: payment.paidAt || null
 });
 
-const createCheckout = async (userId, planId) => {
+const createCheckout = async (userId, planId, site) => {
     const plan = getPlan(planId);
     if (!plan) throw httpError(400, 'Invalid plan.', 'INVALID_PLAN');
 
@@ -66,7 +67,8 @@ const createCheckout = async (userId, planId) => {
         subscriptionType: plan.id,
         amountMinor: plan.amountMinor,
         currency: plan.currency,
-        referencePriceUsd: plan.referencePriceUsd
+        referencePriceUsd: plan.referencePriceUsd,
+        site: knownSite(site) || undefined
     });
 
     let result;
@@ -75,7 +77,7 @@ const createCheckout = async (userId, planId) => {
             cartId: payment.cartId,
             amount: plan.amount,
             currency: plan.currency,
-            description: `LozaTV ${plan.name}`
+            description: `${brandName(payment.site)} ${plan.name}`
         });
     } catch (error) {
         result = null;
@@ -246,7 +248,8 @@ const handleReturn = async (params) => {
             log('return_verify_error', payment, { error: error.message });
         }
     }
-    const url = new URL(getPaytabsConfig().dashboardUrl);
+    // Back to the dashboard of the website the payment started on
+    const url = new URL(pageUrl(getPaytabsConfig().dashboardUrl, payment && payment.site, '/dashboard.html'));
     if (payment) url.searchParams.set('payment', String(payment._id));
     return url.toString();
 }

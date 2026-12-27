@@ -3,6 +3,7 @@ const paymentLinkModel = require('../../../DB/models/paymentLink.model')
 const { parseAmount, getConfigProblems, getPaytabsConfig } = require('./payment.config')
 const paytabs = require('./paytabs.client')
 const { evaluateQueryResult } = require('./payment.service')
+const { knownSite, pageUrl, brandName } = require('./sites')
 
 // Public pay page: lozatv.com/pay.html?amount=100&currency=aed
 // The amount comes from the link and is converted to EGP with these rates
@@ -75,7 +76,7 @@ const toPublic = (link) => ({
     paidAt: link.paidAt || null
 });
 
-const createPaymentLink = async ({ amount, currency, reference }) => {
+const createPaymentLink = async ({ amount, currency, reference, site }) => {
     const q = quote(amount, currency);
     const problems = getConfigProblems();
     if (problems.length) {
@@ -87,7 +88,8 @@ const createPaymentLink = async ({ amount, currency, reference }) => {
         ...q,
         token: crypto.randomBytes(16).toString('hex'),
         cartId: `LTP-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`.toUpperCase(),
-        reference: cleanReference(reference)
+        reference: cleanReference(reference),
+        site: knownSite(site) || undefined
     });
 
     const urls = linkUrls();
@@ -97,7 +99,7 @@ const createPaymentLink = async ({ amount, currency, reference }) => {
             cartId: link.cartId,
             amount: (link.amountMinor / 100).toFixed(2),
             currency: link.currency,
-            description: `LozaTV payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
+            description: `${brandName(link.site)} payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
             callbackUrl: urls.callbackUrl,
             returnUrl: urls.returnUrl,
             framed: true
@@ -183,7 +185,7 @@ const handleLinkReturn = async (params) => {
             log('return_verify_error', link, { error: error.message });
         }
     }
-    const url = new URL(linkUrls().payPageUrl);
+    const url = new URL(pageUrl(linkUrls().payPageUrl, link && link.site, '/pay.html'));
     if (link) url.searchParams.set('order', link.token);
     return url.toString();
 }
@@ -227,8 +229,8 @@ const readCustomer = (body, ip) => {
 }
 
 // Where the browser goes when the card form can't be processed: back to the same pay link
-const payPageError = (body, code) => {
-    const url = new URL(linkUrls().payPageUrl);
+const payPageError = (body, code, site) => {
+    const url = new URL(pageUrl(linkUrls().payPageUrl, site, '/pay.html'));
     for (const [from, to] of [['amount', 'amount'], ['currency', 'currency'], ['ref', 'ref']]) {
         if (typeof body[from] === 'string' && body[from].length <= 64) url.searchParams.set(to, body[from]);
     }
@@ -242,21 +244,21 @@ const isHttpsUrl = (value) => {
 
 // POST /payment/link/pay (a normal browser form post from pay.html).
 // Returns the URL to send the browser to: the bank's 3-D Secure page, or pay.html with the result.
-const payWithCard = async (body = {}, ip) => {
+const payWithCard = async (body = {}, ip, site) => {
     let q, customer;
     try {
         q = quote(body.amount, body.currency);
         customer = readCustomer(body, ip);
     } catch (error) {
-        return payPageError(body, 'invalid_details');
+        return payPageError(body, 'invalid_details', site);
     }
     const paymentToken = typeof body.token === 'string' ? body.token.trim() : '';
-    if (!/^[A-Za-z0-9_-]{6,256}$/.test(paymentToken)) return payPageError(body, 'card_error');
+    if (!/^[A-Za-z0-9_-]{6,256}$/.test(paymentToken)) return payPageError(body, 'card_error', site);
 
     const problems = getConfigProblems();
     if (problems.length) {
         console.error('[payment-link] unavailable, missing config:', problems.join(', '));
-        return payPageError(body, 'unavailable');
+        return payPageError(body, 'unavailable', site);
     }
 
     const link = await paymentLinkModel.create({
@@ -266,7 +268,8 @@ const payWithCard = async (body = {}, ip) => {
         reference: cleanReference(body.ref),
         method: 'card_form',
         customerName: customer.name,
-        customerEmail: customer.email
+        customerEmail: customer.email,
+        site: knownSite(site) || undefined
     });
 
     const urls = linkUrls();
@@ -276,7 +279,7 @@ const payWithCard = async (body = {}, ip) => {
             cartId: link.cartId,
             amount: (link.amountMinor / 100).toFixed(2),
             currency: link.currency,
-            description: `LozaTV payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
+            description: `${brandName(link.site)} payment ${link.originalAmount.toFixed(2)} ${link.originalCurrency}${link.reference ? ` (${link.reference})` : ''}`,
             callbackUrl: urls.callbackUrl,
             returnUrl: urls.returnUrl,
             paymentToken,
@@ -294,7 +297,7 @@ const payWithCard = async (body = {}, ip) => {
         link.responseMessage = 'Card payment could not be started';
         await link.save();
         log('card_initiate_failed', link);
-        return payPageError(body, 'card_failed');
+        return payPageError(body, 'card_failed', site);
     }
 
     link.tranRef = String(result.tran_ref);
@@ -314,7 +317,7 @@ const payWithCard = async (body = {}, ip) => {
     } catch (error) {
         log('card_verify_error', link, { error: error.message });
     }
-    const url = new URL(urls.payPageUrl);
+    const url = new URL(pageUrl(urls.payPageUrl, link.site, '/pay.html'));
     url.searchParams.set('order', link.token);
     return url.toString();
 }

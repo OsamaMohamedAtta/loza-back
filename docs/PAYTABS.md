@@ -47,6 +47,19 @@ See `.env.example`. These are required for payments: `PAYTABS_PROFILE_ID`, `PAYT
 `PAYTABS_CURRENCY=EGP`, `ANNUAL_PRICE_EGP`, `LIFETIME_PRICE_EGP`, `PAYTABS_CALLBACK_URL`,
 `PAYTABS_RETURN_URL`, `FRONTEND_DASHBOARD_URL`.
 
+## Several websites (lozatv.com and vanplayer.com)
+Both websites use this backend. A payment remembers the website it was started on (from the
+browser's `Origin`, or `Referer`, header) and the customer is sent back there after PayTabs:
+- subscriptions → `https://<site>/dashboard.html?payment=<id>`
+- pay links and the card form → `https://<site>/pay.html?...`
+
+The PayTabs description starts with that site's name (`LozaTV` / `Van`). Only `https` and an exact
+host from the list count (`www.` is ignored); anything else, or no header (e.g. the apps), uses
+`FRONTEND_DASHBOARD_URL` / `PAY_PAGE_URL` as before, so nobody can choose another return address.
+When the configured URL already points to the site (e.g. `https://www.lozatv.com/...`) it is kept.
+The list is `lozatv.com,vanplayer.com`; `PAYMENT_SITES` (comma separated) replaces it.
+Code: `src/modules/payment/sites.js`.
+
 ## Tests
 `npm test` runs the payment tests against the real app with an in-memory MongoDB and a mocked PayTabs server.
 If MongoDB can't be downloaded, set `MONGOMS_SYSTEM_BINARY` to a local `mongod`.

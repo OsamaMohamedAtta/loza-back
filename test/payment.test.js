@@ -762,3 +762,91 @@ describe('pay page card form (Managed Form)', () => {
         assert.equal(new URL(last.headers.location).searchParams.get('amount'), '100');
     });
 });
+
+// ---------- several websites: back to the site the payment started on ----------
+describe('payments from lozatv.com and vanplayer.com', () => {
+    const returnFor = async (payment) => (await request(app).post('/payment/return').type('form').send({ cartId: payment.cartId, tranRef: payment.tranRef, respStatus: 'A' })).headers.location;
+
+    const checkoutFrom = async (headers) => {
+        const { token } = await makeUser();
+        const res = await request(app).post('/payment/checkout').set(authed(token)).set(headers).send({ planId: 'yearly' });
+        assert.equal(res.status, 201, JSON.stringify(res.body));
+        return paymentModel.findById(res.body.payment.orderId);
+    }
+
+    test('a subscription paid on vanplayer.com returns to vanplayer.com', async () => {
+        const payment = await checkoutFrom({ Origin: 'https://vanplayer.com' });
+        assert.equal(payment.site, 'vanplayer.com');
+        assert.equal(mock.requests.at(-1).cart_description, 'Van Annual Subscription');
+        assert.equal(await returnFor(payment), `https://vanplayer.com/dashboard.html?payment=${payment._id}`);
+    });
+
+    test('a subscription paid on lozatv.com (or www.lozatv.com) returns to lozatv.com', async () => {
+        for (const origin of ['https://lozatv.com', 'https://www.lozatv.com']) {
+            const payment = await checkoutFrom({ Origin: origin });
+            assert.equal(payment.site, 'lozatv.com');
+            assert.equal(mock.requests.at(-1).cart_description, 'LozaTV Annual Subscription');
+            assert.equal(await returnFor(payment), `https://lozatv.com/dashboard.html?payment=${payment._id}`);
+        }
+    });
+
+    test('the Referer is used when there is no Origin header', async () => {
+        const payment = await checkoutFrom({ Referer: 'https://www.vanplayer.com/dashboard.html?plan=yearly' });
+        assert.equal(await returnFor(payment), `https://vanplayer.com/dashboard.html?payment=${payment._id}`);
+    });
+
+    test('unknown, look-alike or non-https sites can never become the return address', async () => {
+        for (const origin of ['https://evil.example.com', 'https://vanplayer.com.evil.com', 'https://evilvanplayer.com', 'http://vanplayer.com', 'null', 'javascript:alert(1)']) {
+            const payment = await checkoutFrom({ Origin: origin });
+            assert.equal(payment.site, undefined, origin);
+            assert.equal(await returnFor(payment), `https://lozatv.com/dashboard.html?payment=${payment._id}`, origin);
+        }
+        // Apps and old clients without any header keep the configured dashboard
+        const payment = await checkoutFrom({});
+        assert.equal(await returnFor(payment), `https://lozatv.com/dashboard.html?payment=${payment._id}`);
+    });
+
+    test('a stored site that is no longer listed falls back to the configured dashboard', async () => {
+        const payment = await checkoutFrom({ Origin: 'https://vanplayer.com' });
+        process.env.PAYMENT_SITES = 'lozatv.com';
+        try {
+            assert.equal(await returnFor(payment), `https://lozatv.com/dashboard.html?payment=${payment._id}`);
+        } finally { delete process.env.PAYMENT_SITES; }
+    });
+
+    test('a configured www dashboard is kept for its own site', async () => {
+        process.env.FRONTEND_DASHBOARD_URL = 'https://www.lozatv.com/dashboard.html';
+        const loza = await checkoutFrom({ Origin: 'https://lozatv.com' });
+        const van = await checkoutFrom({ Origin: 'https://vanplayer.com' });
+        assert.equal(await returnFor(loza), `https://www.lozatv.com/dashboard.html?payment=${loza._id}`);
+        assert.equal(await returnFor(van), `https://vanplayer.com/dashboard.html?payment=${van._id}`);
+    });
+
+    test('pay links opened on vanplayer.com return to vanplayer.com/pay.html', async () => {
+        const res = await request(app).post('/payment/link').set('X-Forwarded-For', nextIp()).set('Origin', 'https://vanplayer.com').send({ amount: '100', currency: 'aed' });
+        assert.equal(res.status, 201);
+        const link = await paymentLinkModel.findOne({ token: res.body.payment.token });
+        assert.equal(link.site, 'vanplayer.com');
+        assert.match(mock.requests.at(-1).cart_description, /^Van payment 100\.00 AED/);
+        const back = await request(app).post('/payment/link/return').type('form').send({ cartId: link.cartId, tranRef: link.tranRef, respStatus: 'A' });
+        assert.equal(back.headers.location, `https://vanplayer.com/pay.html?order=${link.token}`);
+    });
+
+    test('pay links opened on lozatv.com still return to lozatv.com/pay.html', async () => {
+        const res = await request(app).post('/payment/link').set('X-Forwarded-For', nextIp()).set('Origin', 'https://lozatv.com').send({ amount: '100', currency: 'aed' });
+        const link = await paymentLinkModel.findOne({ token: res.body.payment.token });
+        const back = await request(app).post('/payment/link/return').type('form').send({ cartId: link.cartId, tranRef: link.tranRef, respStatus: 'A' });
+        assert.equal(back.headers.location, `https://lozatv.com/pay.html?order=${link.token}`);
+    });
+
+    test('the card form on vanplayer.com sends results and errors back to vanplayer.com', async () => {
+        const ok = await cardPay({}).set('Origin', 'https://vanplayer.com');
+        assert.match(ok.headers.location, /^https:\/\/secure-egypt\.paytabs\.com\//); // 3-D Secure page
+        const link = await paymentLinkModel.findOne();
+        assert.equal(link.site, 'vanplayer.com');
+        const back = await request(app).post('/payment/link/return').type('form').send({ cartId: link.cartId, tranRef: link.tranRef, respStatus: 'A' });
+        assert.equal(back.headers.location, `https://vanplayer.com/pay.html?order=${link.token}`);
+        const bad = await cardPay({ email: 'nope' }).set('Origin', 'https://vanplayer.com');
+        assert.match(bad.headers.location, /^https:\/\/vanplayer\.com\/pay\.html\?.*error=invalid_details/);
+    });
+});
